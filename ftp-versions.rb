@@ -19,7 +19,7 @@ module FtpVersions
     url=url.sub(%r{([^/])$}, "\\1/")
 
     version = []
-    IO.popen(["curl", "-s", url]) do |io|
+    IO.popen(["curl", "-sS", "--max-time", "60", url]) do |io|
       while io.gets
         $_.chomp!
         if $_ =~ /(\d+) (\w+ \d+ (?: \d+|\d+:\d+)) (emacs-([\d.]+(?:-rc\d*|[a-z])?).tar.[xg]z)$/
@@ -27,6 +27,8 @@ module FtpVersions
         end
       end
     end
+    raise "curl failed for #{url}: #{$?.exitstatus ? "exit #{$?.exitstatus}" : "signal #{$?.termsig}"}" unless $?.success?
+    raise "no versions parsed from #{url}" if version.empty?
 
     compression_priority = { '.xz' => 1, '.gz' => 0 }
     version.sort_by{ |v| [v[:version], compression_priority[File.extname(v[:file])]] }
