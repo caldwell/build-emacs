@@ -28,7 +28,7 @@ module FtpVersions
       end
     end
     raise "curl failed for #{url}: #{$?.exitstatus ? "exit #{$?.exitstatus}" : "signal #{$?.termsig}"}" unless $?.success?
-    raise "no versions parsed from #{url}" if version.empty?
+    warn "no versions parsed from #{url}" if version.empty?
 
     compression_priority = { '.xz' => 1, '.gz' => 0 }
     version.sort_by{ |v| [v[:version], compression_priority[File.extname(v[:file])]] }

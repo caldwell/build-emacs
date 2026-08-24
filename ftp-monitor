@@ -39,6 +39,7 @@ types = { pretest: { url: FtpVersions::PretestUrl,
 types.each do |kind, config|
   puts "Checking for #{kind} in #{config[:url]}"
   latest = FtpVersions.versions(config[:url]).last
+  next unless latest
 
   warn "no current #{kind} found in .meta files" unless config[:meta]
   Vsh.touch("#{disable}new-#{kind}") unless latest[:version].to_s == config[:meta]&.send(:[], 'emacs_rev')
