@@ -56,15 +56,15 @@ fn main() {
 }
 
 fn launch() -> Result<(), Box<dyn Error>> {
-    let version_str = capture("sw_vers -productVersion")?;
+    let version_str = macos::sw_vers_product()?;
     let version = Version::from(version_str.trim()).ok_or(format!("Couldn't parse version: '{}'", version_str))?;
-    let arch = capture("uname -m")?.trim().to_owned();
+    let arch = macos::uname_arch()?;
 
     // For some reason the "Open using Rosetta" option gets set on arm machines. This causes `uname` to report
     // x86_64 and the x86_64 binary crashes under Rosetta (the compiler outputs x86_64 instructions that
     // Rosetta doesn't handle). This confuses people so lets just undercut the Finder checkbox and run the
     // proper native exe.
-    let rosetta = capture("sysctl -in sysctl.proc_translated")?.trim() == "1";
+    let rosetta = macos::sysctl_rosetta()?;
     let arch = if arch == "x86_64" && rosetta { "arm64".to_owned() } else { arch };
 
     // Support direct symlinks to Emacs.app/Contents/MacOS/Emacs
@@ -145,10 +145,6 @@ fn path_append(env: &mut HashMap<OsString,OsString>, var: &str, additions: &[&Pa
     if !new.is_empty() {
         env.insert(var, new);
     }
-}
-
-fn capture(command: &str) -> Result<String, Box<dyn Error>> {
-    Ok(String::from_utf8(Command::new("sh").arg("-c").arg(command).output()?.stdout)?)
 }
 
 const DUMP_ENV_NAME: &str = "EMACS_LAUNCHER_PLEASE_DUMP_YOUR_ENV";
@@ -272,9 +268,64 @@ mod maybe_utf8 { // Is all this worth a more readable serialization between the 
     }
 }
 
+mod macos {
+    use std::error::Error;
+    use std::ffi::{c_char,c_int,c_void};
+    use std::io::ErrorKind;
+    use libc::size_t;
+
+    // uname -m
+    pub fn uname_arch() -> Result<String, Box<dyn Error>> {
+        let mut utsname: libc::utsname = libc::utsname { machine:[0; _], nodename:[0; _], release:[0;_], sysname:[0;_], version:[0;_] };
+        if unsafe { libc::uname(&mut utsname) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // This dumb unsafe cast is because libc defines the arrays as c_char (i8) but from_bytes_until_nul() wants a &[u8].
+        let machine_u8 = unsafe { &*(&utsname.machine as &[i8] as *const _ as *const [u8]) };
+        Ok(std::ffi::CStr::from_bytes_until_nul(machine_u8)?.to_string_lossy().into_owned())
+    }
+
+    // sysctl -in sysctl.proc_translated
+    pub fn sysctl_rosetta() -> Result<bool, Box<dyn Error>> {
+        // Not in libc :-(
+        unsafe extern "C" { fn sysctlbyname(name: *const c_char, oldp: *mut c_void, oldlenp: *mut size_t, newp: *mut c_void, newlen: size_t) -> c_int; }
+
+        let mut translated: u32 = 0;
+        let mut len: size_t = std::mem::size_of::<u32>();
+        if unsafe { sysctlbyname(c"sysctl.proc_translated".as_ptr(),
+                                 &mut translated as *mut u32 as *mut c_void,
+                                 &mut len as *mut size_t,
+                                 std::ptr::null::<c_void>() as *mut c_void, 0) } != 0 {
+            match std::io::Error::last_os_error() {
+                // If sysctl.proc_translated doesn't exist then it's gotta be either a very old or a future system, in which case it's not running under rosetta.
+                errno if errno.kind() == ErrorKind::NotFound => { return Ok(false) }
+                errno => { return Err(errno.into()) }
+            }
+        }
+        Ok(translated != 0)
+    }
+
+    // sw_vers -productVersion
+    pub fn sw_vers_product() -> Result<String, Box<dyn Error>> {
+        use objc2_foundation::{ns_string,NSDictionary,NSString,NSURL};
+        unsafe {
+            let version = NSDictionary::<NSString,NSString>::dictionaryWithContentsOfURL_error(&NSURL::fileURLWithPath(ns_string!("/System/Library/CoreServices/SystemVersion.plist")))
+                .map_err(|e| format!("Reading /System/Library/CoreServices/SystemVersion.plist: {e}"))?;
+            let Some(v) = version.valueForKey(ns_string!("ProductVersion")) else {
+                Err("No ProductVersion in /System/Library/CoreServices/SystemVersion.plist".to_string())?
+            };
+            Ok(v.to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
+
+    fn capture(command: &str) -> Result<String, Box<dyn Error>> {
+        Ok(String::from_utf8(Command::new("sh").arg("-c").arg(command).output()?.stdout)?)
+    }
 
     #[test]
     fn test_path_append() {
@@ -317,5 +368,27 @@ mod test {
         assert!(matches!(b[0], MaybeUTF8::UTF8(_)));
         assert!(matches!(b[1], MaybeUTF8::UTF8(_)));
         assert!(matches!(b[2], MaybeUTF8::Raw(_)));
+    }
+
+    #[test]
+    fn uname_works() {
+        let arch = macos::uname_arch().expect("uname_arch()");
+        let os_arch = capture("uname -m").expect("uname command").trim().to_owned();
+        assert_eq!(arch, os_arch);
+    }
+
+    #[test]
+    /// Note: to properly test this you should also run (on an aarch mac): cargo test --target x86_64-apple-darwin
+    fn sysctl_works() {
+        let translated = macos::sysctl_rosetta().expect("sysctl_rosetta()");
+        let rosetta = capture("sysctl -in sysctl.proc_translated").expect("sysctl command").trim() == "1";
+        assert_eq!(translated, rosetta);
+    }
+
+    #[test]
+    fn sw_vers_works() {
+        let product_version = macos::sw_vers_product().expect("sw_vers_product()");
+        let os_product_version = capture("sw_vers -productVersion").expect("sw_vers command").trim().to_owned();
+        assert_eq!(product_version, os_product_version);
     }
 }
