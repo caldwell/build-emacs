@@ -61,8 +61,9 @@ fn launch() -> Result<(), Box<dyn Error>> {
     let arch = capture("uname -m")?.trim().to_owned();
 
     // For some reason the "Open using Rosetta" option gets set on arm machines. This causes `uname` to report
-    // x86_64 and the x86_64 binary crashes under Rosetta for reasons I don't understand. This confuses people
-    // so lets just undercut the Finder checkbox and run the proper native exe.
+    // x86_64 and the x86_64 binary crashes under Rosetta (the compiler outputs x86_64 instructions that
+    // Rosetta doesn't handle). This confuses people so lets just undercut the Finder checkbox and run the
+    // proper native exe.
     let rosetta = capture("sysctl -in sysctl.proc_translated")?.trim() == "1";
     let arch = if arch == "x86_64" && rosetta { "arm64".to_owned() } else { arch };
 
