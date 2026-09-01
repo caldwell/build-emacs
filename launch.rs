@@ -57,7 +57,7 @@ fn main() {
 
 fn launch() -> Result<(), Box<dyn Error>> {
     let version_str = capture("sw_vers -productVersion")?;
-    let version = Version::from(&version_str.trim()).ok_or(format!("Couldn't parse version: '{}'", version_str))?;
+    let version = Version::from(version_str.trim()).ok_or(format!("Couldn't parse version: '{}'", version_str))?;
     let arch = capture("uname -m")?.trim().to_owned();
 
     // For some reason the "Open using Rosetta" option gets set on arm machines. This causes `uname` to report
@@ -95,9 +95,8 @@ fn launch() -> Result<(), Box<dyn Error>> {
         .collect();
     let mut compat: Vec<&Variant> = candidates.iter().filter(|v| v.arch == arch && version_compare::compare(&v.version, &version_str) != Ok(Cmp::Gt)).collect();
     compat.sort_by(|a,b| version_compare::compare(&b.version, &a.version).unwrap_or(Cmp::Eq).ord().unwrap());
-    let emacs = compat.iter().nth(0);
 
-    if let Some(emacs) = emacs {
+    if let Some(emacs) = compat.first() {
         let mut env = if unsafe { libc::getppid() } == 1 { // Our parent process id is 1 when we get launched from Finder (or the Dock, or some other OS way).
             get_shell_environment().or_else::<(),_>(|e| { eprintln!("get_shell_environment failed: {}", e); Ok(dedup_environment()) }).unwrap()
         } else {
@@ -138,12 +137,12 @@ fn launch() -> Result<(), Box<dyn Error>> {
 // Append directories to a path env var (but only if the directories exist)
 fn path_append(env: &mut HashMap<OsString,OsString>, var: &str, additions: &[&Path]) {
     let var = OsString::from_str(var).unwrap();
-    let mut new = env.get(&var).map(|v| v.clone()).unwrap_or(OsString::new());
+    let mut new = env.get(&var).cloned().unwrap_or_default();
     for dir in additions.iter().filter(|dir| dir.is_dir()) {
-        if new.len() != 0 { new.push(OsStr::new(":")) }
+        if !new.is_empty() { new.push(OsStr::new(":")) }
         new.push(dir.as_os_str());
     }
-    if new.len() > 0 {
+    if !new.is_empty() {
         env.insert(var, new);
     }
 }
@@ -153,13 +152,12 @@ fn capture(command: &str) -> Result<String, Box<dyn Error>> {
 }
 
 const DUMP_ENV_NAME: &str = "EMACS_LAUNCHER_PLEASE_DUMP_YOUR_ENV";
-use serde_json;
 use std::os::unix::io::FromRawFd;
 
 use maybe_utf8::MaybeUTF8;
 
 fn possibly_dump_environment() {
-    if let Some(fd_s) = std::env::var_os(&DUMP_ENV_NAME) {
+    if let Some(fd_s) = std::env::var_os(DUMP_ENV_NAME) {
         let fd = fd_s.to_string_lossy().parse::<i32>().unwrap_or(1);
         let writer = unsafe { std::fs::File::from_raw_fd(fd) };
         let mut env = vec![];
