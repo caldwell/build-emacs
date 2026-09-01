@@ -82,8 +82,8 @@ fn launch() -> Result<(), Box<dyn Error>> {
 
     let file_re = Regex::new(r"^.*-(.+)-([\d._]+)$").unwrap();
     let candidates: Vec<Variant> = glob(&exe.parent().unwrap_or(Path::new(".")).join("Emacs-*").into_os_string().to_string_lossy())?
-        .filter(|p| p.is_ok()).map(|p| p.unwrap())
-        .map(|file| {
+        .filter_map(|p| p.ok())
+        .filter_map(|file| {
             file_re.captures(&file.to_string_lossy())
                 .map(|c| { Variant{
                                exe: file.clone(),
@@ -92,7 +92,6 @@ fn launch() -> Result<(), Box<dyn Error>> {
                                id: format!("{}-{}", &c[1], &c[2]),
                 }})
         })
-        .filter(|v| v.is_some()).map(|v| v.unwrap())
         .collect();
     let mut compat: Vec<&Variant> = candidates.iter().filter(|v| v.arch == arch && version_compare::compare(&v.version, &version_str) != Ok(Cmp::Gt)).collect();
     compat.sort_by(|a,b| version_compare::compare(&b.version, &a.version).unwrap_or(Cmp::Eq).ord().unwrap());
