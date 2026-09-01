@@ -49,7 +49,7 @@ use regex::Regex;
 use dialog::show_dialog;
 
 fn main() {
-    possibly_dump_environment();
+    env::possibly_dump_environment();
     if let Err(e) = launch() {
         show_dialog("Emacs failed to launch!", &e.to_string())
     }
@@ -98,9 +98,9 @@ fn launch() -> Result<(), Box<dyn Error>> {
 
     if let Some(emacs) = compat.first() {
         let mut env = if unsafe { libc::getppid() } == 1 { // Our parent process id is 1 when we get launched from Finder (or the Dock, or some other OS way).
-            get_shell_environment().or_else::<(),_>(|e| { eprintln!("get_shell_environment failed: {}", e); Ok(dedup_environment()) }).unwrap()
+            env::get_shell_environment().or_else::<(),_>(|e| { eprintln!("get_shell_environment failed: {}", e); Ok(env::dedup_environment()) }).unwrap()
         } else {
-            dedup_environment() // Probably launched from Terminal, inherit env vars in this case.
+            env::dedup_environment() // Probably launched from Terminal, inherit env vars in this case.
         };
 
         // Emacs.app sticks Emacs.app/Contents/MacOS/{bin,libexec} on the end of the PATH when it starts, so if we
@@ -147,78 +147,86 @@ fn path_append(env: &mut HashMap<OsString,OsString>, var: &str, additions: &[&Pa
     }
 }
 
-const DUMP_ENV_NAME: &str = "EMACS_LAUNCHER_PLEASE_DUMP_YOUR_ENV";
-use std::os::unix::io::FromRawFd;
+mod env {
+    use std::error::Error;
+    use std::vec::Vec;
+    use std::collections::hash_map::HashMap;
+    use std::process::Command;
+    use std::ffi::OsString;
 
-use maybe_utf8::MaybeUTF8;
+    const DUMP_ENV_NAME: &str = "EMACS_LAUNCHER_PLEASE_DUMP_YOUR_ENV";
+    use std::os::unix::io::FromRawFd;
 
-fn possibly_dump_environment() {
-    if let Some(fd_s) = std::env::var_os(DUMP_ENV_NAME) {
-        let fd = fd_s.to_string_lossy().parse::<i32>().unwrap_or(1);
-        let writer = unsafe { std::fs::File::from_raw_fd(fd) };
-        let mut env = vec![];
-        for (k, v) in std::env::vars_os() {
-            if k != DUMP_ENV_NAME {
-                env.push([MaybeUTF8::new(k),MaybeUTF8::new(v)]);
+    use crate::maybe_utf8::MaybeUTF8;
+
+    pub fn possibly_dump_environment() {
+        if let Some(fd_s) = std::env::var_os(DUMP_ENV_NAME) {
+            let fd = fd_s.to_string_lossy().parse::<i32>().unwrap_or(1);
+            let writer = unsafe { std::fs::File::from_raw_fd(fd) };
+            let mut env = vec![];
+            for (k, v) in std::env::vars_os() {
+                if k != DUMP_ENV_NAME {
+                    env.push([MaybeUTF8::new(k),MaybeUTF8::new(v)]);
+                }
             }
+            if let Err(e) = serde_json::to_writer(writer, &env) {
+                eprintln!("couldn't serialize: {}\n", e);
+                std::process::exit(1);
+            }
+
+            std::process::exit(0);
         }
-        if let Err(e) = serde_json::to_writer(writer, &env) {
-            eprintln!("couldn't serialize: {}\n", e);
-            std::process::exit(1);
+    }
+
+    fn pipe() -> Result<(std::fs::File, std::fs::File), std::io::Error> {
+        let mut fds: [libc::c_int; 2] = [0,0];
+        let res = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        if res != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe { Ok((std::fs::File::from_raw_fd(fds[0]),
+                     std::fs::File::from_raw_fd(fds[1]))) }
+    }
+
+    pub fn get_shell_environment() -> Result<HashMap<OsString,OsString>, Box<dyn Error>> {
+        use std::os::unix::io::AsRawFd;
+        use std::io::Read;
+
+        fn osstr(s: &str) -> OsString { OsString::from(s) }
+        let (mut reader, writer) = pipe()?;
+        let mut command = Command::new(std::env::var_os("SHELL").unwrap_or(osstr("sh")));
+        let mut child = command.args([osstr("--login"), osstr("-c"), std::env::current_exe()?.into_os_string()])
+                                        .env(DUMP_ENV_NAME, format!("{}", writer.as_raw_fd()))
+                                        .stdin(std::process::Stdio::null())
+                                        .spawn()?;
+        drop(writer); // force parent to close writer
+        let mut env_raw = Vec::new();
+        let r2end = reader.read_to_end(&mut env_raw);
+        let status = child.wait()?; // Make sure we call wait
+        if !status.success() { Err(format!("Command: {command:?}\nFailed: {status}"))? }
+        let _count = r2end?;
+
+        // This dedupes environment variables as a side effect (see comment in dedup_environment())
+        let mut env: HashMap<OsString,OsString> = HashMap::new();
+        for e in serde_json::from_slice::<Vec<[MaybeUTF8;2]>>(&env_raw)? {
+            env.insert(e[0].clone().into(), e[1].clone().into());
         }
 
-        std::process::exit(0);
-    }
-}
-
-fn pipe() -> Result<(std::fs::File, std::fs::File), std::io::Error> {
-    let mut fds: [libc::c_int; 2] = [0,0];
-    let res = unsafe { libc::pipe(fds.as_mut_ptr()) };
-    if res != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    unsafe { Ok((std::fs::File::from_raw_fd(fds[0]),
-                 std::fs::File::from_raw_fd(fds[1]))) }
-}
-
-fn get_shell_environment() -> Result<HashMap<OsString,OsString>, Box<dyn Error>> {
-    use std::os::unix::io::AsRawFd;
-    use std::io::Read;
-
-    fn osstr(s: &str) -> OsString { OsString::from(s) }
-    let (mut reader, writer) = pipe()?;
-    let mut command = Command::new(std::env::var_os("SHELL").unwrap_or(osstr("sh")));
-    let mut child = command.args([osstr("--login"), osstr("-c"), std::env::current_exe()?.into_os_string()])
-                                    .env(DUMP_ENV_NAME, format!("{}", writer.as_raw_fd()))
-                                    .stdin(std::process::Stdio::null())
-                                    .spawn()?;
-    drop(writer); // force parent to close writer
-    let mut env_raw = Vec::new();
-    let r2end = reader.read_to_end(&mut env_raw);
-    let status = child.wait()?; // Make sure we call wait
-    if !status.success() { Err(format!("Command: {command:?}\nFailed: {status}"))? }
-    let _count = r2end?;
-
-    // This dedupes environment variables as a side effect (see comment in dedup_environment())
-    let mut env: HashMap<OsString,OsString> = HashMap::new();
-    for e in serde_json::from_slice::<Vec<[MaybeUTF8;2]>>(&env_raw)? {
-        env.insert(e[0].clone().into(), e[1].clone().into());
+        Ok(env)
     }
 
-    Ok(env)
-}
-
-fn dedup_environment() -> HashMap<OsString,OsString> {
-    // This dedupes environment variables. Mac OS X 10.10
-    // (Yosemite) always gives us 2 PATHs(!!)  See:
-    // https://github.com/caldwell/build-emacs/issues/39 This iterates
-    // through such that the last key wins, which is what we want since the
-    // first PATH is always the boring PATH=/usr/bin:/bin:/usr/sbin:/sbin
-    let mut env: HashMap<OsString,OsString> = HashMap::new();
-    for (k, v) in std::env::vars_os() {
-        env.insert(k,v);
+    pub fn dedup_environment() -> HashMap<OsString,OsString> {
+        // This dedupes environment variables. Mac OS X 10.10
+        // (Yosemite) always gives us 2 PATHs(!!)  See:
+        // https://github.com/caldwell/build-emacs/issues/39 This iterates
+        // through such that the last key wins, which is what we want since the
+        // first PATH is always the boring PATH=/usr/bin:/bin:/usr/sbin:/sbin
+        let mut env: HashMap<OsString,OsString> = HashMap::new();
+        for (k, v) in std::env::vars_os() {
+            env.insert(k,v);
+        }
+        env
     }
-    env
 }
 
 mod dialog { // Cocoa native dialog for fatal errors
@@ -322,6 +330,7 @@ mod macos {
 #[cfg(test)]
 mod test {
     use super::*;
+    use super::maybe_utf8::MaybeUTF8;
 
     fn capture(command: &str) -> Result<String, Box<dyn Error>> {
         Ok(String::from_utf8(Command::new("sh").arg("-c").arg(command).output()?.stdout)?)
