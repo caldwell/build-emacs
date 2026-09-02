@@ -56,20 +56,20 @@ fn main() {
 }
 
 fn launch() -> Result<(), Box<dyn Error>> {
-    let version_str = macos::sw_vers_product()?;
+    let version_str = macos::sw_vers_product().wrap_err("sw_vers")?;
     let version = Version::from(version_str.trim()).ok_or(format!("Couldn't parse version: '{}'", version_str))?;
-    let arch = macos::uname_arch()?;
+    let arch = macos::uname_arch().wrap_err("uname")?;
 
     // For some reason the "Open using Rosetta" option gets set on arm machines. This causes `uname` to report
     // x86_64 and the x86_64 binary crashes under Rosetta (the compiler outputs x86_64 instructions that
     // Rosetta doesn't handle). This confuses people so lets just undercut the Finder checkbox and run the
     // proper native exe.
-    let rosetta = macos::sysctl_rosetta()?;
+    let rosetta = macos::sysctl_rosetta().wrap_err("sysctl")?;
     let arch = if arch == "x86_64" && rosetta { "arm64".to_owned() } else { arch };
 
     // Support direct symlinks to Emacs.app/Contents/MacOS/Emacs
-    let mut exe = std::env::current_exe()?;
-    while exe.as_path().is_symlink() { exe = std::fs::read_link(exe)? }
+    let mut exe = std::env::current_exe().wrap_err("Couldn't find bundle path")?;
+    while exe.as_path().is_symlink() { exe = std::fs::read_link(&exe).wrap_err1("readlink", &exe.to_string_lossy())? }
 
     #[derive(Clone,Debug)]
     struct Variant {
@@ -80,7 +80,9 @@ fn launch() -> Result<(), Box<dyn Error>> {
     }
 
     let file_re = Regex::new(r"^.*-(.+)-([\d._]+)$").unwrap();
-    let candidates: Vec<Variant> = glob(&exe.parent().unwrap_or(Path::new(".")).join("Emacs-*").into_os_string().to_string_lossy())?
+    let exe_dir = exe.parent().unwrap_or(Path::new("."));
+    let candidates_glob = exe_dir.join("Emacs-*").into_os_string().to_string_lossy().to_string();
+    let candidates: Vec<Variant> = glob(&candidates_glob).wrap_err1("glob", &candidates_glob)?
         .filter_map(|p| p.ok())
         .filter_map(|file| {
             file_re.captures(&file.to_string_lossy())
@@ -105,7 +107,7 @@ fn launch() -> Result<(), Box<dyn Error>> {
         // Emacs.app sticks Emacs.app/Contents/MacOS/{bin,libexec} on the end of the PATH when it starts, so if we
         // stick our own architecture dependent paths on the end of the PATH then they will override Emacs's paths
         // while not affecting any user paths.
-        let base_dir = exe.parent().unwrap_or(Path::new(".")).canonicalize()?;
+        let base_dir = exe_dir.canonicalize().wrap_err1("canonicalize", &exe_dir.to_string_lossy())?;
         path_append(&mut env, "PATH", &[&base_dir.join(format!("bin-{}", emacs.id)),
                                         &base_dir.join(format!("libexec-{}", emacs.id))]);
 
@@ -119,7 +121,7 @@ fn launch() -> Result<(), Box<dyn Error>> {
             .args(std::env::args_os().skip(1))
             .env_clear()
             .envs(env)
-            .exec())?
+            .exec()).wrap_err1("exec", &emacs.exe.to_string_lossy())?
     }
 
     show_dialog("This application will not run on your computer. Sorry!",
@@ -143,6 +145,20 @@ fn path_append(env: &mut HashMap<OsString,OsString>, var: &str, additions: &[&Pa
     }
     if !new.is_empty() {
         env.insert(var, new);
+    }
+}
+
+trait WrapError<T> {
+    fn wrap_err(self, message: &str) -> Result<T, Box<dyn Error>>;
+    fn wrap_err1(self, message: &str, arg: &str) -> Result<T, Box<dyn Error>>;
+}
+
+impl<T,E: std::fmt::Display> WrapError<T> for Result<T,E> {
+    fn wrap_err(self, message: &str) -> Result<T, Box<dyn Error>> {
+        self.map_err(|e| format!("{message}: {e}").into())
+    }
+    fn wrap_err1(self, message: &str, arg: &str) -> Result<T, Box<dyn Error>> {
+        self.map_err(|e| format!("{message}({arg}): {e}").into())
     }
 }
 
@@ -280,6 +296,7 @@ mod macos {
     use std::ffi::{c_char,c_int,c_void};
     use std::io::ErrorKind;
     use libc::size_t;
+    use crate::WrapError;
 
     // uname -m
     pub fn uname_arch() -> Result<String, Box<dyn Error>> {
@@ -289,11 +306,11 @@ mod macos {
         }
         // This dumb unsafe cast is because libc defines the arrays as c_char (i8) but from_bytes_until_nul() wants a &[u8].
         let machine_u8 = unsafe { &*(&utsname.machine as &[i8] as *const _ as *const [u8]) };
-        Ok(std::ffi::CStr::from_bytes_until_nul(machine_u8)?.to_string_lossy().into_owned())
+        Ok(std::ffi::CStr::from_bytes_until_nul(machine_u8).wrap_err("from_cstr")?.to_string_lossy().into_owned())
     }
 
     // sysctl -in sysctl.proc_translated
-    pub fn sysctl_rosetta() -> Result<bool, Box<dyn Error>> {
+    pub fn sysctl_rosetta() -> Result<bool, std::io::Error> {
         // Not in libc :-(
         unsafe extern "C" { fn sysctlbyname(name: *const c_char, oldp: *mut c_void, oldlenp: *mut size_t, newp: *mut c_void, newlen: size_t) -> c_int; }
 
@@ -306,7 +323,7 @@ mod macos {
             match std::io::Error::last_os_error() {
                 // If sysctl.proc_translated doesn't exist then it's gotta be either a very old or a future system, in which case it's not running under rosetta.
                 errno if errno.kind() == ErrorKind::NotFound => { return Ok(false) }
-                errno => { return Err(errno.into()) }
+                errno => { return Err(errno) }
             }
         }
         Ok(translated != 0)
@@ -317,7 +334,7 @@ mod macos {
         use objc2_foundation::{ns_string,NSDictionary,NSString,NSURL};
         unsafe {
             let version = NSDictionary::<NSString,NSString>::dictionaryWithContentsOfURL_error(&NSURL::fileURLWithPath(ns_string!("/System/Library/CoreServices/SystemVersion.plist")))
-                .map_err(|e| format!("Reading /System/Library/CoreServices/SystemVersion.plist: {e}"))?;
+                .wrap_err("Reading /System/Library/CoreServices/SystemVersion.plist")?;
             let Some(v) = version.valueForKey(ns_string!("ProductVersion")) else {
                 Err("No ProductVersion in /System/Library/CoreServices/SystemVersion.plist".to_string())?
             };
