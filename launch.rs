@@ -58,13 +58,13 @@ fn main() {
 fn launch() -> Result<(), Box<dyn Error>> {
     let version_str = macos::sw_vers_product().wrap_err("sw_vers")?;
     let version = Version::from(version_str.trim()).ok_or(format!("Couldn't parse version: '{}'", version_str))?;
-    let arch = macos::uname_arch().wrap_err("uname")?;
+    let arch = macos::sysctl_arch().wrap_err("sysctl_arch")?;
 
     // For some reason the "Open using Rosetta" option gets set on arm machines. This causes `uname` to report
     // x86_64 and the x86_64 binary crashes under Rosetta (the compiler outputs x86_64 instructions that
     // Rosetta doesn't handle). This confuses people so lets just undercut the Finder checkbox and run the
     // proper native exe.
-    let rosetta = macos::sysctl_rosetta().wrap_err("sysctl")?;
+    let rosetta = macos::sysctl_rosetta().wrap_err("sysctl_rosetta")?;
     let arch = if arch == "x86_64" && rosetta { "arm64".to_owned() } else { arch };
 
     // Support direct symlinks to Emacs.app/Contents/MacOS/Emacs
@@ -298,35 +298,37 @@ mod macos {
     use libc::size_t;
     use crate::WrapError;
 
-    // uname -m
-    pub fn uname_arch() -> Result<String, Box<dyn Error>> {
-        let mut utsname: libc::utsname = libc::utsname { machine:[0; _], nodename:[0; _], release:[0;_], sysname:[0;_], version:[0;_] };
-        if unsafe { libc::uname(&mut utsname) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
+    /// Unsafe because T *must* be a zeroable type (so no references or NonZero<>).
+    unsafe fn sysctl<T>(name: &std::ffi::CStr) -> Result<T, std::io::Error> {
+        // Not in libc :-(
+        unsafe extern "C" { fn sysctlbyname(name: *const c_char, oldp: *mut c_void, oldlenp: *mut size_t, newp: *mut c_void, newlen: size_t) -> c_int; }
+
+        let mut value: T = unsafe { std::mem::zeroed() };
+        let mut len: size_t = std::mem::size_of_val(&value);
+        if unsafe { sysctlbyname(name.as_ptr(),
+                                 &mut value as *mut _ as *mut c_void,
+                                 &mut len as *mut size_t,
+                                 std::ptr::null::<c_void>() as *mut c_void, 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        // This dumb unsafe cast is because libc defines the arrays as c_char (i8) but from_bytes_until_nul() wants a &[u8].
-        let machine_u8 = unsafe { &*(&utsname.machine as &[i8] as *const _ as *const [u8]) };
-        Ok(std::ffi::CStr::from_bytes_until_nul(machine_u8).wrap_err("from_cstr")?.to_string_lossy().into_owned())
+        Ok(value)
     }
 
     // sysctl -in sysctl.proc_translated
     pub fn sysctl_rosetta() -> Result<bool, std::io::Error> {
-        // Not in libc :-(
-        unsafe extern "C" { fn sysctlbyname(name: *const c_char, oldp: *mut c_void, oldlenp: *mut size_t, newp: *mut c_void, newlen: size_t) -> c_int; }
-
-        let mut translated: u32 = 0;
-        let mut len: size_t = std::mem::size_of::<u32>();
-        if unsafe { sysctlbyname(c"sysctl.proc_translated".as_ptr(),
-                                 &mut translated as *mut u32 as *mut c_void,
-                                 &mut len as *mut size_t,
-                                 std::ptr::null::<c_void>() as *mut c_void, 0) } != 0 {
-            match std::io::Error::last_os_error() {
-                // If sysctl.proc_translated doesn't exist then it's gotta be either a very old or a future system, in which case it's not running under rosetta.
-                errno if errno.kind() == ErrorKind::NotFound => { return Ok(false) }
-                errno => { return Err(errno) }
-            }
-        }
+        let translated: u32 = match unsafe { sysctl(c"sysctl.proc_translated") } { // Safe because u32 is zeroable.
+            // If sysctl.proc_translated doesn't exist then it's gotta be either a very old or a future system, in which case it's not running under rosetta.
+            Err(errno) if errno.kind() == ErrorKind::NotFound => { return Ok(false) }
+            Err(errno) => { return Err(errno) }
+            Ok(v) => v,
+        };
         Ok(translated != 0)
+    }
+
+    // sysctl -n hw.machine / uname -m
+    pub fn sysctl_arch() -> Result<String, std::io::Error> {
+        let arch_bytes: [u8; 64] = unsafe { sysctl(c"hw.machine")? }; // Safe because [u8;64] is zeroable.
+        Ok(std::ffi::CStr::from_bytes_until_nul(&arch_bytes).wrap_err("from_cstr").expect("no null in arch string").to_string_lossy().into_owned())
     }
 
     // sw_vers -productVersion
@@ -396,8 +398,8 @@ mod test {
     }
 
     #[test]
-    fn uname_works() {
-        let arch = macos::uname_arch().expect("uname_arch()");
+    fn sysctl_arch_works() {
+        let arch = macos::sysctl_arch().expect("sysctl_arch()");
         let os_arch = capture("uname -m").expect("uname command").trim().to_owned();
         assert_eq!(arch, os_arch);
     }
