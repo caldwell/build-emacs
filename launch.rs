@@ -69,8 +69,7 @@ fn launch() -> Result<(), Box<dyn Error>> {
 
     // Support direct symlinks to Emacs.app/Contents/MacOS/Emacs
     let mut exe = std::env::current_exe()?;
-    //while exe.as_path().is_symlink() { exe = std::fs::read_link(exe)? } // is_symlink() is unstable :-(
-    while std::fs::symlink_metadata(&exe)?.file_type().is_symlink() { exe = std::fs::read_link(exe)? }
+    while exe.as_path().is_symlink() { exe = std::fs::read_link(exe)? }
 
     #[derive(Clone,Debug)]
     struct Variant {
