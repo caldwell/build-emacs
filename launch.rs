@@ -42,7 +42,7 @@ use std::ffi::{OsString,OsStr};
 use std::os::unix::process::CommandExt; // for .exec()
 use std::str::FromStr;
 
-use version_compare::{Cmp, Version};
+use version_compare::Cmp;
 use glob::glob;
 use regex::Regex;
 
@@ -57,7 +57,6 @@ fn main() {
 
 fn launch() -> Result<(), Box<dyn Error>> {
     let version_str = macos::sw_vers_product().wrap_err("sw_vers")?;
-    let version = Version::from(version_str.trim()).ok_or(format!("Couldn't parse version: '{}'", version_str))?;
     let arch = macos::sysctl_arch().wrap_err("sysctl_arch")?;
 
     // For some reason the "Open using Rosetta" option gets set on arm machines. This causes `uname` to report
@@ -126,7 +125,7 @@ fn launch() -> Result<(), Box<dyn Error>> {
 
     show_dialog("This application will not run on your computer. Sorry!",
                 &format!("The Emacs Launcher detected OS version {} on {} architecture.\n\nThe detected Emacs binaries are:\n{}",
-                         version, arch,
+                         version_str, arch,
                          match candidates.iter().map(|v| format!("• arch {}, min OS {}\n", v.arch, v.version)).collect::<Vec<String>>().join("") {
                              s if s == "" => String::from("None. :-("),
                              s => s,
