@@ -70,33 +70,9 @@ fn launch() -> Result<(), Box<dyn Error>> {
     let mut exe = std::env::current_exe().wrap_err("Couldn't find bundle path")?;
     while exe.as_path().is_symlink() { exe = std::fs::read_link(&exe).wrap_err1("readlink", &exe.to_string_lossy())? }
 
-    #[derive(Clone,Debug)]
-    struct Variant {
-        exe: PathBuf,
-        arch: String,
-        version: String,
-        id: String,
-    }
-
-    let file_re = Regex::new(r"^.*-(.+)-([\d._]+)$").unwrap();
     let exe_dir = exe.parent().unwrap_or(Path::new("."));
-    let candidates_glob = exe_dir.join("Emacs-*").into_os_string().to_string_lossy().to_string();
-    let candidates: Vec<Variant> = glob(&candidates_glob).wrap_err1("glob", &candidates_glob)?
-        .filter_map(|p| p.ok())
-        .filter_map(|file| {
-            file_re.captures(&file.to_string_lossy())
-                .map(|c| { Variant{
-                               exe: file.clone(),
-                               arch: c[1].to_owned(),
-                               version: c[2].replace("_",".").to_owned(),  // see the 'combine-and-package' script in the build-emacs repo
-                               id: format!("{}-{}", &c[1], &c[2]),
-                }})
-        })
-        .collect();
-    let mut compat: Vec<&Variant> = candidates.iter().filter(|v| v.arch == arch && version_compare::compare(&v.version, &version_str) != Ok(Cmp::Gt)).collect();
-    compat.sort_by(|a,b| version_compare::compare(&b.version, &a.version).unwrap_or(Cmp::Eq).ord().unwrap());
-
-    if let Some(emacs) = compat.first() {
+    let candidates = Candidates::new(&exe_dir);
+    if let Some(emacs) = candidates.best_emacs(&arch, &version_str) {
         let mut env = if unsafe { libc::getppid() } == 1 { // Our parent process id is 1 when we get launched from Finder (or the Dock, or some other OS way).
             env::get_shell_environment().or_else::<(),_>(|e| { eprintln!("get_shell_environment failed: {}", e); Ok(env::dedup_environment()) }).unwrap()
         } else {
@@ -126,12 +102,48 @@ fn launch() -> Result<(), Box<dyn Error>> {
     show_dialog("This application will not run on your computer. Sorry!",
                 &format!("The Emacs Launcher detected OS version {} on {} architecture.\n\nThe detected Emacs binaries are:\n{}",
                          version_str, arch,
-                         match candidates.iter().map(|v| format!("• arch {}, min OS {}\n", v.arch, v.version)).collect::<Vec<String>>().join("") {
+                         match candidates.0.iter().map(|v| format!("• arch {}, min OS {}\n", v.arch, v.version)).collect::<Vec<String>>().join("") {
                              s if s == "" => String::from("None. :-("),
                              s => s,
                          }
                 ));
    Ok(())
+}
+
+#[derive(Clone,Debug)]
+struct Variant {
+    exe: PathBuf,
+    arch: String,
+    version: String,
+    id: String,
+}
+
+struct Candidates(Vec<Variant>);
+
+impl Candidates {
+    pub fn new(dir: &Path) -> Self {
+        let file_re = Regex::new(r"^.*-(.+)-([\d._]+)$").unwrap();
+        let candidates_glob = format!("{}/Emacs-*", glob::Pattern::escape(&dir.to_string_lossy()));
+        Candidates(glob(&candidates_glob).wrap_err1("glob", &candidates_glob).unwrap()
+            .filter_map(|p| p.ok())
+            .filter_map(|file| {
+                file_re.captures(&file.to_string_lossy())
+                    .map(|c| { Variant{
+                                   exe: file.clone(),
+                                   arch: c[1].to_owned(),
+                                   version: c[2].replace("_",".").to_owned(),  // see the 'combine-and-package' script in the build-emacs repo
+                                   id: format!("{}-{}", &c[1], &c[2]),
+                    }})
+            })
+            .collect())
+    }
+
+    pub fn best_emacs<'a>(&'a self, arch: &str, os_version: &str) -> Option<&'a Variant> {
+        // This errs on the side of inclusiveness if the os_version cannot be parsed as a version for some reason.
+        let mut compat: Vec<&Variant> = self.0.iter().filter(|v| v.arch == arch && version_compare::compare(&v.version, os_version) != Ok(Cmp::Gt)).collect();
+        compat.sort_by(|a,b| version_compare::compare(&b.version, &a.version).unwrap_or(Cmp::Eq).ord().unwrap());
+        compat.first().map(|v|*v)
+    }
 }
 
 // Append directories to a path env var (but only if the directories exist)
@@ -351,6 +363,57 @@ mod test {
 
     fn capture(command: &str) -> Result<String, Box<dyn Error>> {
         Ok(String::from_utf8(Command::new("sh").arg("-c").arg(command).output()?.stdout)?)
+    }
+
+    fn build_candidates(dir: &Path) -> Candidates {
+        std::fs::create_dir_all(dir).expect("create_dir_all");
+        for arch in ["arm64", "x86_64"] {
+            for os in ["10_10", "10_15", "11", "12", "15", "26"] {
+                std::fs::write(dir.join(&format!("Emacs-{arch}-{os}")),
+                               &format!("#!/bin/sh\necho 'Hello from {arch} {os}'\n")).expect("fs::write");
+            }
+        }
+        let candidates = Candidates::new(dir);
+        assert_eq!(candidates.0.len(), 2 * 6);
+        candidates
+    }
+
+    #[test]
+    fn test_candidates() {
+        let tmp_dir = tempfile::TempDir::new().expect("TmpDir");
+
+        let candidates = build_candidates(tmp_dir.path());
+
+        assert_eq!(candidates.best_emacs("arm64",  "27").unwrap().exe,    tmp_dir.path().join("Emacs-arm64-26"));
+        assert_eq!(candidates.best_emacs("arm64",  "26").unwrap().exe,    tmp_dir.path().join("Emacs-arm64-26"));
+        assert_eq!(candidates.best_emacs("arm64",  "25").unwrap().exe,    tmp_dir.path().join("Emacs-arm64-15"));
+        assert_eq!(candidates.best_emacs("arm64",  "15").unwrap().exe,    tmp_dir.path().join("Emacs-arm64-15"));
+        assert_eq!(candidates.best_emacs("arm64",  "14").unwrap().exe,    tmp_dir.path().join("Emacs-arm64-12"));
+        assert_eq!(candidates.best_emacs("arm64",  "13").unwrap().exe,    tmp_dir.path().join("Emacs-arm64-12"));
+        assert_eq!(candidates.best_emacs("arm64",  "12").unwrap().exe,    tmp_dir.path().join("Emacs-arm64-12"));
+        assert_eq!(candidates.best_emacs("x86_64", "26").unwrap().exe,    tmp_dir.path().join("Emacs-x86_64-26"));
+        assert_eq!(candidates.best_emacs("x86_64", "11").unwrap().exe,    tmp_dir.path().join("Emacs-x86_64-11"));
+        assert_eq!(candidates.best_emacs("x86_64", "10.16").unwrap().exe, tmp_dir.path().join("Emacs-x86_64-10_15"));
+        assert_eq!(candidates.best_emacs("x86_64", "10.15").unwrap().exe, tmp_dir.path().join("Emacs-x86_64-10_15"));
+        assert_eq!(candidates.best_emacs("x86_64", "10.14").unwrap().exe, tmp_dir.path().join("Emacs-x86_64-10_10"));
+        assert_eq!(candidates.best_emacs("x86_64", "10.13").unwrap().exe, tmp_dir.path().join("Emacs-x86_64-10_10"));
+        assert_eq!(candidates.best_emacs("x86_64", "10.12").unwrap().exe, tmp_dir.path().join("Emacs-x86_64-10_10"));
+        assert_eq!(candidates.best_emacs("x86_64", "10.11").unwrap().exe, tmp_dir.path().join("Emacs-x86_64-10_10"));
+        assert_eq!(candidates.best_emacs("x86_64", "10.10").unwrap().exe, tmp_dir.path().join("Emacs-x86_64-10_10"));
+        assert_eq!(candidates.best_emacs("x86_64", "10.9").map(|v| &v.exe), None, "os version too low gets nothing");
+        assert_eq!(candidates.best_emacs("x86_64", "x").unwrap().exe,    tmp_dir.path().join("Emacs-x86_64-26"), "bad os version number gets highest");
+    }
+
+    #[test]
+    fn test_weird_dir_names() {
+        let tmp_dir = tempfile::TempDir::new().expect("TmpDir");
+
+        build_candidates(&tmp_dir.path().join("[haha"));
+        build_candidates(&tmp_dir.path().join("**"));
+        build_candidates(&tmp_dir.path().join("x**x"));
+        build_candidates(&tmp_dir.path().join("x*x"));
+        build_candidates(&tmp_dir.path().join("]"));
+        build_candidates(&tmp_dir.path().join("*"));
     }
 
     #[test]
