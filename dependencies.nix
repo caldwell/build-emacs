@@ -9,7 +9,7 @@ let
   macos_major_version =
     let v = splitVersion macos_full_version;
     in if (compareVersions macos_full_version "11.0") < 0
-       then (elemAt v 0) + "_" + (elemAt v 0)
+       then (elemAt v 0) + "." + (elemAt v 1)
        else (elemAt v 0);
 
   system = {
