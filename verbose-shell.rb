@@ -13,7 +13,7 @@ class VerboseShell
 
     def system_trace(*args)
       return unless @verbose > 0
-      puts "+ "+args.map{|a| a =~ /\s/ ? '"'+a+'"' : a}.join(' ') # TODO: Fix quoting so it's more shell-like
+      puts "+ "+args.map(&:to_s).map{|a| a =~ /\s/ ? '"'+a+'"' : a}.join(' ') # TODO: Fix quoting so it's more shell-like
     end
 
     class ShellError < RuntimeError
