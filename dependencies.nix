@@ -22,7 +22,7 @@ let
     } else throw "Haven't figured out what runs on macOS ${macos_major_version} (x86_64)";
 
     aarch64-darwin = {
-      pkgs = nixpkgs_at_rev "a8d610af3f1a5fb71e23e08434d8d61a466fc942";
+      pkgs = nixpkgs_at_rev "9166c1c574e359658c018c4a8a852ded7e553a18";
       tree-sitter = pkgs.tree-sitter;
     };
   }.${currentSystem} or (throw "Unknown macOS system ${currentSystem}");
